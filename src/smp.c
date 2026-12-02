@@ -640,7 +640,7 @@ static void smp_s2r_pcie_reinit(void)
     if (wdt_s2r_guard_enter(&guard, S2R_PCIE_WDT_SECONDS))
         reboot();
     int ret = 0;
-    if (chip_id == T6020) {
+    if (chip_id == T6020 || chip_id == T6021) {
         /*
          * After SLP_S2R, power-gate /arm-io/apcie domains in reverse ADT order before
          * pcie_reinit_after_sleep() brings them back up cleanly. Skip /arm-io/ans here:
