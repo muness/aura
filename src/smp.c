@@ -596,9 +596,60 @@ struct aura_s2r_mailbox {
 
 static struct aura_s2r_mailbox s2r_mailbox SMP_SHARED ALIGNED(64);
 
+/*
+ * TEST: the wake's steps in PMU scratch, which a reset keeps: one byte at 0x830e, beside the
+ * step notes Linux's sleep driver leaves at 0x8308. T602x only (nub-spmi0, PMU at USID 0xb).
+ * The controller's address is looked up while the ADT is at hand and kept where the wake,
+ * back from RVBAR, can read it. One extended long write, bounded waits, no printing.
+ */
+#define S2R_NOTE_USID 0xb
+#define S2R_NOTE_REG  0x830e
+static u64 s2r_note_base SMP_SHARED ALIGNED(64);
+
+static void s2r_note_init(void)
+{
+    int path[8];
+    u64 base = 0;
+
+    s2r_note_base = 0;
+    if ((chip_id == T6020 || chip_id == T6021) &&
+        adt_path_offset_trace(adt, "/arm-io/nub-spmi0", path) >= 0 &&
+        adt_get_reg(adt, path, "reg", 0, &base, NULL) >= 0)
+        s2r_note_base = base;
+    dc_cvac_range(&s2r_note_base, sizeof(s2r_note_base));
+}
+
+static void s2r_wake_note(u8 step)
+{
+    u64 b = s2r_note_base, t0;
+
+    if (!b)
+        return;
+    t0 = mrs(CNTPCT_EL0);
+    while (!(read32(b) & BIT(8)))
+        if (mrs(CNTPCT_EL0) - t0 >= 120000)
+            return;
+    for (int i = 0; i < 16 && !(read32(b) & BIT(24)); i++)
+        read32(b + 0x08);
+    write32(b + 0x04, ((u32)S2R_NOTE_REG << 16) | BIT(15) | (S2R_NOTE_USID << 8) | 0x30);
+    write32(b + 0x04, step);
+    t0 = mrs(CNTPCT_EL0);
+    do {
+        if (!(read32(b) & BIT(24))) {
+            read32(b + 0x08);
+            write32(b + 0x80, 1);
+            (void)read32(b + 0x80);
+            return;
+        }
+    } while (mrs(CNTPCT_EL0) - t0 < 120000);
+}
+
 /* Returns the mailbox's physical address: aura's mapping is the identity. */
 u64 smp_s2r_publish(void)
 {
+    s2r_note_init();
+    /* Each boot leaves this, so the OS side can tell the wake's notes will land. */
+    s2r_wake_note(0xa0);
     s2r_mailbox.magic = AURA_S2R_MAGIC;
     s2r_mailbox.boot_mpidr = mrs(MPIDR_EL1) & 0xFFFFFF;
     s2r_mailbox.resume_pa = 0;
@@ -637,8 +688,11 @@ static void smp_s2r_pcie_reinit(void)
     for (iodev_id_t id = 0; id < IODEV_NUM; id++)
         iodev_set_usage(id, iodev_get_usage(id) & ~USAGE_CONSOLE);
 
-    if (wdt_s2r_guard_enter(&guard, S2R_PCIE_WDT_SECONDS))
+    if (wdt_s2r_guard_enter(&guard, S2R_PCIE_WDT_SECONDS)) {
+        s2r_wake_note(0xad);
         reboot();
+    }
+    s2r_wake_note(0xa3);
     int ret = 0;
     if (chip_id == T6020 || chip_id == T6021) {
         /*
@@ -651,10 +705,13 @@ static void smp_s2r_pcie_reinit(void)
     } else {
         ret = pmgr_adt_power_enable("/arm-io/ans");
     }
+    s2r_wake_note(0xa4);
     if (!ret)
         ret = pcie_reinit_after_sleep();
-    if (ret)
+    if (ret) {
+        s2r_wake_note(0xac);
         reboot();
+    }
     wdt_s2r_guard_exit(&guard);
 }
 
@@ -673,6 +730,8 @@ void smp_s2r_return_to_os(void)
 
     /* A reset the OS didn't arm: reboot rather than guess what state it's in. */
     bool armed = entry && (mrs(MPIDR_EL1) & 0xFFFFFF) == s2r_mailbox.boot_mpidr;
+
+    s2r_wake_note(armed ? 0xa1 : 0xae);
     /*
      * One line on the always-on DockChannel only: USB and the display are the OS's. Only
      * if it fits: with nobody draining the FIFO (a T6040, whose OS keeps the DockChannel
@@ -683,7 +742,9 @@ void smp_s2r_return_to_os(void)
     if (!armed)
         reboot();
 
+    s2r_wake_note(0xa2);
     smp_s2r_pcie_reinit();
+    s2r_wake_note(0xa5);
 
     /*
      * On unlocked-RVBAR SoCs (e.g. T6020), SLP_S2R resets secondary RVBARs to
@@ -715,6 +776,7 @@ void smp_s2r_return_to_os(void)
     }
     sysop("isb");
 
+    s2r_wake_note(0xa6);
     ((void (*)(void))entry)();
     reboot();
 }
